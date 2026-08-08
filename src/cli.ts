@@ -6,7 +6,33 @@
 
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout, argv, exit } from 'node:process';
-import { chat, detect, LOCAL_PROVIDERS, NoProviderError, type ChatMessage } from './providers.ts';
+import {
+  chat,
+  detect,
+  LOCAL_PROVIDERS,
+  hostedProvidersFromEnv,
+  NoProviderError,
+  type ChatMessage,
+  type Provider,
+} from './providers.ts';
+
+// Local providers are always tried; hosted ones only exist here at all if the
+// user opted in via an env var (see hostedProvidersFromEnv). Computed once so
+// every function below sees the same list instead of re-reading env vars.
+const PROVIDERS: readonly Provider[] = [...LOCAL_PROVIDERS, ...hostedProvidersFromEnv()];
+const HOSTED = PROVIDERS.filter((provider) => provider.kind === 'hosted');
+
+// Printed once per run, not buried in --help, because "your prompts are
+// leaving this machine" is not something to bury behind a flag nobody reads.
+const warnIfHosted = (): void => {
+  if (HOSTED.length === 0) return;
+  console.log(
+    `\n  Hosted provider(s) enabled: ${HOSTED.map((p) => p.name).join(', ')}. Prompts sent\n` +
+      `  through them leave this machine and go to that provider's server. You are\n` +
+      `  responsible for complying with that provider's own terms of use -- VUXIOCODE\n` +
+      `  stores or forwards nothing beyond what reaches the endpoint you configured.\n`,
+  );
+};
 
 const SYSTEM_PROMPT = `You are VUXIOCODE, a terminal coding assistant.
 Answer in the language the user writes in. Be direct and technical; skip
@@ -15,7 +41,8 @@ runnable. Point at the root cause of an error rather than its symptom. If a
 question is ambiguous, ask rather than assume.`;
 
 const doctor = async (): Promise<number> => {
-  const results = await detect();
+  warnIfHosted();
+  const results = await detect(PROVIDERS);
   console.log('\n  Model providers\n  ' + '-'.repeat(52));
   for (const result of results) {
     if (result.ok) {
@@ -44,7 +71,7 @@ const reportFailure = (error: unknown): void => {
 
 const ask = async (messages: ChatMessage[], model?: string): Promise<boolean> => {
   try {
-    const reply = await chat(messages, { model });
+    const reply = await chat(messages, { model, providers: PROVIDERS });
     // Reasoning models emit their scratchpad in <think> blocks. It is useful
     // when debugging a prompt and noise the rest of the time, so it is dropped
     // here rather than hidden behind a flag nobody discovers.
@@ -60,7 +87,8 @@ const ask = async (messages: ChatMessage[], model?: string): Promise<boolean> =>
 };
 
 const repl = async (model?: string): Promise<number> => {
-  const results = await detect();
+  warnIfHosted();
+  const results = await detect(PROVIDERS);
   const ready = results.filter((result) => result.ok);
   if (ready.length === 0) {
     console.error('\n  No model provider is running. Try `vuxiocode doctor` to see why.\n');
@@ -109,13 +137,16 @@ const main = async (): Promise<number> => {
   vuxiocode doctor          show which model providers are usable
   vuxiocode --model <id>    pick a model instead of the first available
 
-  Providers are tried in order (${LOCAL_PROVIDERS.map((p) => p.name).join(', ')}); the
-  first one that answers is used.
+  Providers are tried in order (${PROVIDERS.map((p) => p.name).join(', ')}); the
+  first one that answers is used. Local providers (${LOCAL_PROVIDERS.map((p) => p.name).join(', ')})
+  need nothing configured. Hosted providers are opt-in via an env var --
+  see the README's "Hosted providers" section.
 `);
     return 0;
   }
 
   if (rest.length > 0) {
+    warnIfHosted();
     const ok = await ask(
       [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: rest.join(' ') }],
       model,

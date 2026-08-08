@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chat, probe, NoProviderError, type Provider } from '../src/providers.ts';
+import { chat, probe, hostedProvidersFromEnv, NoProviderError, type Provider } from '../src/providers.ts';
 
 const provider = (name: string, port: number): Provider => ({
   name,
@@ -154,4 +154,72 @@ test('no API key is ever sent to a local provider', async () => {
     const headers = (call.init?.headers ?? {}) as Record<string, string>;
     assert.equal(headers.Authorization, undefined, 'a local provider needs no credential');
   }
+});
+
+test('a provider with an apiKey sends it as a Bearer header, on both probe and chat', async () => {
+  const hosted: Provider = {
+    name: 'hosted',
+    baseUrl: 'http://127.0.0.1:9999/v1',
+    hint: 'n/a',
+    kind: 'hosted',
+    apiKey: 'sk-test-123',
+  };
+  const calls = await withFetch(
+    (url) => (url.endsWith('/models') ? models('some-model') : reply('hi')),
+    async () => {
+      await chat([{ role: 'user', content: 'hi' }], { providers: [hosted] });
+    },
+  );
+  assert.equal(calls.length, 2, 'expected one /models probe and one /chat/completions call');
+  for (const call of calls) {
+    const headers = (call.init?.headers ?? {}) as Record<string, string>;
+    assert.equal(headers.Authorization, 'Bearer sk-test-123');
+  }
+});
+
+test('hostedProvidersFromEnv returns nothing when no opt-in env var is set', () => {
+  assert.deepEqual(hostedProvidersFromEnv({}), []);
+});
+
+test('hostedProvidersFromEnv builds an API-key provider from VUXIOCODE_API_KEY + VUXIOCODE_BASE_URL', () => {
+  const providers = hostedProvidersFromEnv({
+    VUXIOCODE_API_KEY: 'sk-abc',
+    VUXIOCODE_BASE_URL: 'https://api.groq.com/openai/v1',
+  });
+  assert.equal(providers.length, 1);
+  assert.equal(providers[0]?.apiKey, 'sk-abc');
+  assert.equal(providers[0]?.baseUrl, 'https://api.groq.com/openai/v1');
+  assert.equal(providers[0]?.kind, 'hosted');
+  assert.equal(providers[0]?.name, 'hosted', 'defaults to a generic name when none is given');
+});
+
+test('VUXIOCODE_PROVIDER_NAME overrides the default "hosted" name', () => {
+  const providers = hostedProvidersFromEnv({
+    VUXIOCODE_API_KEY: 'sk-abc',
+    VUXIOCODE_BASE_URL: 'https://api.groq.com/openai/v1',
+    VUXIOCODE_PROVIDER_NAME: 'groq',
+  });
+  assert.equal(providers[0]?.name, 'groq');
+});
+
+test('an API key alone, with no base URL, configures nothing', () => {
+  assert.deepEqual(hostedProvidersFromEnv({ VUXIOCODE_API_KEY: 'sk-abc' }), []);
+});
+
+test('hostedProvidersFromEnv adds the chatgpt proxy, with no apiKey, when VUXIOCODE_CHATGPT is set', () => {
+  const providers = hostedProvidersFromEnv({ VUXIOCODE_CHATGPT: '1' });
+  assert.equal(providers.length, 1);
+  assert.equal(providers[0]?.name, 'chatgpt');
+  assert.equal(providers[0]?.baseUrl, 'http://127.0.0.1:10531/v1');
+  assert.equal(providers[0]?.apiKey, undefined, 'the openai-oauth proxy needs no API key');
+  assert.equal(providers[0]?.kind, 'hosted');
+});
+
+test('both hosted providers can be configured at once', () => {
+  const providers = hostedProvidersFromEnv({
+    VUXIOCODE_API_KEY: 'sk-abc',
+    VUXIOCODE_BASE_URL: 'https://api.groq.com/openai/v1',
+    VUXIOCODE_CHATGPT: '1',
+  });
+  assert.equal(providers.length, 2);
 });

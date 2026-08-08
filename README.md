@@ -25,9 +25,11 @@ $ vuxiocode doctor
 
 ## Why local first
 
-Nothing here reads an API key. Local providers do not need one, so on a normal
-run there is no credential on the machine to leak, forward, or accidentally
-commit. Your code and your prompts stay on your machine.
+On a default run, nothing here reads a credential. Local providers do not
+need one, so there is nothing on the machine to leak, forward, or
+accidentally commit, and your code and your prompts stay on your machine.
+That stays true unless you deliberately opt into a hosted provider (below) —
+it is never on by default, and every run using one says so out loud.
 
 ## Requirements
 
@@ -47,6 +49,41 @@ Any one of these is enough:
 
 All three expose an OpenAI-compatible `/v1` endpoint, which is why they share
 one client here instead of three that would need keeping in sync.
+
+## Hosted providers (opt-in, bring your own)
+
+Local providers are always tried, automatically, with no setup beyond
+installing one. Hosted providers are the opposite on every point: they exist
+only if you set an environment variable, they need something to authenticate
+you (an API key, or an already-running local proxy), and every run using one
+prints a reminder that your prompts are leaving this machine.
+
+**Any OpenAI-compatible API-key host** — Groq, OpenAI itself, or anything
+else that speaks the same `/v1/chat/completions` shape:
+
+```bash
+export VUXIOCODE_API_KEY=sk-...
+export VUXIOCODE_BASE_URL=https://api.groq.com/openai/v1
+export VUXIOCODE_PROVIDER_NAME=groq   # optional, cosmetic only
+vuxiocode
+```
+
+**Your own ChatGPT account**, via [openai-oauth](https://github.com/EvanZhouDev/openai-oauth)
+(unofficial, third-party, Apache-2.0 — not run or endorsed by OpenAI for
+this):
+
+```bash
+npx openai-oauth@latest        # in one terminal; sign in when it asks
+VUXIOCODE_CHATGPT=1 vuxiocode  # in another
+```
+
+**Neither of these is VUXIOCODE's to be responsible for.** You are supplying
+your own credentials to a service you chose, and you are the one bound by
+that service's terms of use — an API key's, or in the ChatGPT case, the
+account's own terms and whatever risk an unofficial OAuth bridge carries.
+VUXIOCODE does not store, log, or transmit either one anywhere except
+straight to the base URL you configured, and reads them fresh from the
+environment on every run rather than writing them to a file.
 
 ## Use
 
@@ -86,8 +123,12 @@ node --test
 ```
 
 The tests stub `fetch`, so they pass with no model provider running — including
-in CI, where there is none. They cover each branch above, plus one asserting no
-`Authorization` header is ever sent to a local provider.
+in CI, where there is none. They cover each branch above, plus the hosted-vs-
+local boundary: no `Authorization` header is ever sent to a local provider, a
+provider with an `apiKey` sends it as a Bearer header on both the probe and
+the real request, and `hostedProvidersFromEnv` is checked directly for each
+opt-in var, including that setting only one of `VUXIOCODE_API_KEY` /
+`VUXIOCODE_BASE_URL` configures nothing.
 
 ## License
 

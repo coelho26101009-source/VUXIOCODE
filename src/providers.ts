@@ -5,15 +5,26 @@
 // three near-identical clients for one protocol would be three things to keep
 // in sync instead of one.
 //
-// Nothing here ever reads a hosted API key. A local provider does not need
-// one, and the hosted path deliberately goes through VUXIO's own backend,
-// which holds its key server-side -- so no key exists on this machine to leak.
+// LOCAL_PROVIDERS never reads a credential -- a local provider does not need
+// one, so on a normal run there is no key on this machine to leak, forward,
+// or accidentally commit. Anything that talks to somebody else's server (an
+// API-key host, or an OAuth proxy like a locally-run ChatGPT bridge) is a
+// *hosted* provider instead: opt-in only, built from hostedProvidersFromEnv
+// below, never silently added to the default fallback chain a plain
+// `vuxiocode` run tries.
 
 export type Provider = {
   readonly name: string;
   readonly baseUrl: string;
   /** Shown when this provider cannot be reached, so the fix is obvious. */
   readonly hint: string;
+  /** Unset (or 'local') for something running on this machine with nothing
+   * leaving it; 'hosted' for anything that sends prompts to somebody else's
+   * server, whether or not it happens to need a bearer token to do it. */
+  readonly kind?: 'local' | 'hosted';
+  /** Sent as `Authorization: Bearer <apiKey>`. A local provider must never
+   * set this -- see the "no API key is ever sent to a local provider" test. */
+  readonly apiKey?: string;
 };
 
 export const LOCAL_PROVIDERS: readonly Provider[] = [
@@ -21,6 +32,56 @@ export const LOCAL_PROVIDERS: readonly Provider[] = [
   { name: 'lmstudio', baseUrl: 'http://127.0.0.1:1234/v1', hint: 'start the local server in LM Studio' },
   { name: 'llamacpp', baseUrl: 'http://127.0.0.1:8080/v1', hint: 'start it with `llama-server -m <model.gguf>`' },
 ];
+
+/**
+ * Hosted providers, built from environment variables -- never from a config
+ * file, so there is nothing here to accidentally commit with a real key in
+ * it. Two independent, unrelated ways to opt in:
+ *
+ *   VUXIOCODE_API_KEY + VUXIOCODE_BASE_URL   any OpenAI-compatible host that
+ *     takes an API key (Groq, OpenAI itself, and others) -- not one of them
+ *     hardcoded by name, since the request shape is identical either way and
+ *     picking one to special-case would just be a worse version of an env var.
+ *
+ *   VUXIOCODE_CHATGPT=1   the local proxy started by `npx openai-oauth`,
+ *     which authenticates via your own ChatGPT account instead of an API
+ *     key and needs none. Unofficial, third-party, Apache-2.0
+ *     (github.com/EvanZhouDev/openai-oauth) -- not run or endorsed by
+ *     OpenAI for this, and you are responsible for that account's own
+ *     terms of use, the same way you are for any API key you set here.
+ *
+ * Both are opt-in on purpose. A `vuxiocode` run with neither set behaves
+ * exactly like before this existed: local providers only, nothing leaves
+ * the machine.
+ */
+export const hostedProvidersFromEnv = (
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Provider[] => {
+  const providers: Provider[] = [];
+
+  const apiKey = env.VUXIOCODE_API_KEY;
+  const baseUrl = env.VUXIOCODE_BASE_URL;
+  if (apiKey && baseUrl) {
+    providers.push({
+      name: env.VUXIOCODE_PROVIDER_NAME || 'hosted',
+      baseUrl,
+      hint: 'check VUXIOCODE_API_KEY and VUXIOCODE_BASE_URL',
+      kind: 'hosted',
+      apiKey,
+    });
+  }
+
+  if (env.VUXIOCODE_CHATGPT) {
+    providers.push({
+      name: 'chatgpt',
+      baseUrl: 'http://127.0.0.1:10531/v1',
+      hint: 'run `npx openai-oauth@latest` in another terminal and sign in',
+      kind: 'hosted',
+    });
+  }
+
+  return providers;
+};
 
 export type Model = { readonly provider: Provider; readonly id: string };
 
@@ -78,10 +139,19 @@ const describe = (error: unknown): string => {
   return String(error);
 };
 
+/** `{}` for a local provider; a Bearer header for one that has an apiKey.
+ * The one place this decision is made, so probe() and chat() cannot drift. */
+const authHeaders = (provider: Provider): Record<string, string> =>
+  provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {};
+
 /** Ask one provider which models it has. Never throws. */
 export const probe = async (provider: Provider, timeoutMs = 1500): Promise<ProbeResult> => {
   try {
-    const response = await withTimeout(`${provider.baseUrl}/models`, {}, timeoutMs);
+    const response = await withTimeout(
+      `${provider.baseUrl}/models`,
+      { headers: authHeaders(provider) },
+      timeoutMs,
+    );
     if (!response.ok) {
       return { provider, ok: false, reason: `HTTP ${response.status}` };
     }
@@ -155,7 +225,7 @@ export const chat = async (
         `${provider.baseUrl}/chat/completions`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders(provider) },
           body: JSON.stringify({ model: id, messages, stream: false }),
         },
         options.timeoutMs ?? 120_000,
