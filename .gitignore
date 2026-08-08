@@ -1,0 +1,28 @@
+# Secrets. Nothing matching these may ever reach the repository.
+# VUXIOCODE talks to local providers, which need no credential -- but a hosted
+# provider added later would, and the time to have this rule is before that
+# happens, not after a key has already been committed.
+.env
+.env.*
+*.env
+*.key
+*.pem
+secrets.json
+credentials.json
+
+# Node
+node_modules/
+npm-debug.log*
+.npm/
+
+# Build output. There is no build step today (Node runs the TypeScript source
+# directly); these are here so an added bundler cannot quietly commit its output.
+dist/
+build/
+*.tsbuildinfo
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

@@ -1,0 +1,25 @@
+{
+  "name": "vuxiocode",
+  "version": "0.1.0",
+  "description": "Terminal coding assistant that runs against local models, falling through providers until one answers",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "bin": {
+    "vuxiocode": "src/cli.ts"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node src/cli.ts",
+    "doctor": "node src/cli.ts doctor",
+    "test": "node --test"
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
+  "dependencies": {},
+  "devDependencies": {}
+}

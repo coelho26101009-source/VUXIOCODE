@@ -1,0 +1,183 @@
+// Where VUXIOCODE can get a model from, and the order it tries them in.
+//
+// Ollama, LM Studio and llama.cpp all expose an OpenAI-compatible /v1
+// endpoint, so they share one adapter and differ only by base URL. Writing
+// three near-identical clients for one protocol would be three things to keep
+// in sync instead of one.
+//
+// Nothing here ever reads a hosted API key. A local provider does not need
+// one, and the hosted path deliberately goes through VUXIO's own backend,
+// which holds its key server-side -- so no key exists on this machine to leak.
+
+export type Provider = {
+  readonly name: string;
+  readonly baseUrl: string;
+  /** Shown when this provider cannot be reached, so the fix is obvious. */
+  readonly hint: string;
+};
+
+export const LOCAL_PROVIDERS: readonly Provider[] = [
+  { name: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', hint: 'start it with `ollama serve`' },
+  { name: 'lmstudio', baseUrl: 'http://127.0.0.1:1234/v1', hint: 'start the local server in LM Studio' },
+  { name: 'llamacpp', baseUrl: 'http://127.0.0.1:8080/v1', hint: 'start it with `llama-server -m <model.gguf>`' },
+];
+
+export type Model = { readonly provider: Provider; readonly id: string };
+
+export type ProbeResult =
+  | { readonly provider: Provider; readonly ok: true; readonly models: string[] }
+  | { readonly provider: Provider; readonly ok: false; readonly reason: string };
+
+export type Attempt = { provider: string; reason: string };
+
+/** Every provider that was tried and the reason each one failed. */
+export class NoProviderError extends Error {
+  // Assigned in the body rather than declared as a constructor parameter
+  // property: Node runs this file by stripping types, and a parameter property
+  // is the rare TypeScript syntax that emits runtime code, so it is rejected
+  // outright. Keeping to syntax that erases cleanly is what lets the CLI run
+  // straight from source with no build step.
+  readonly attempts: readonly Attempt[];
+
+  constructor(attempts: readonly Attempt[]) {
+    super(
+      `No model provider could be reached.\n${attempts
+        .map(({ provider, reason }) => `  - ${provider}: ${reason}`)
+        .join('\n')}`,
+    );
+    this.name = 'NoProviderError';
+    this.attempts = attempts;
+  }
+}
+
+// A provider that accepts the connection but never answers would otherwise
+// hang the CLI with no output. Every request here is bounded.
+const withTimeout = async (
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const describe = (error: unknown): string => {
+  if (error instanceof Error) {
+    // fetch reports a closed port as a bare "fetch failed"; its cause carries
+    // the code (ECONNREFUSED) that actually tells you what happened.
+    const cause = (error as { cause?: { code?: string } }).cause;
+    if (cause?.code === 'ECONNREFUSED') return 'not running';
+    if (error.name === 'AbortError' || error.name === 'TimeoutError') return 'timed out';
+    return error.message;
+  }
+  return String(error);
+};
+
+/** Ask one provider which models it has. Never throws. */
+export const probe = async (provider: Provider, timeoutMs = 1500): Promise<ProbeResult> => {
+  try {
+    const response = await withTimeout(`${provider.baseUrl}/models`, {}, timeoutMs);
+    if (!response.ok) {
+      return { provider, ok: false, reason: `HTTP ${response.status}` };
+    }
+    const body = (await response.json()) as { data?: { id?: string }[] };
+    const models = (body.data ?? []).map((entry) => entry.id).filter((id): id is string => !!id);
+    if (models.length === 0) {
+      return { provider, ok: false, reason: 'reachable but has no models installed' };
+    }
+    return { provider, ok: true, models };
+  } catch (error) {
+    return { provider, ok: false, reason: describe(error) };
+  }
+};
+
+/**
+ * Probe every provider at once and return them in preference order.
+ *
+ * Concurrent rather than sequential: probing three providers one at a time
+ * means a provider that is merely slow delays the ones behind it, and startup
+ * is the moment a CLI can least afford to feel stuck.
+ */
+export const detect = async (
+  providers: readonly Provider[] = LOCAL_PROVIDERS,
+): Promise<ProbeResult[]> => {
+  const results = await Promise.all(providers.map((provider) => probe(provider)));
+  return results;
+};
+
+export type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
+
+/**
+ * Send `messages` to the first provider that accepts them.
+ *
+ * The loop is the point: a provider that is down, has no models, or fails
+ * mid-request is skipped and the next one is tried. Only when every provider
+ * has failed does this throw, and the error names each attempt -- a silent
+ * fallback that hides which backend answered is worse than no fallback,
+ * because the reply looks identical either way.
+ */
+export const chat = async (
+  messages: readonly ChatMessage[],
+  options: {
+    providers?: readonly Provider[];
+    model?: string;
+    timeoutMs?: number;
+    onProvider?: (model: Model) => void;
+  } = {},
+): Promise<{ text: string; model: Model }> => {
+  const providers = options.providers ?? LOCAL_PROVIDERS;
+  const attempts: { provider: string; reason: string }[] = [];
+
+  for (const provider of providers) {
+    const probed = await probe(provider);
+    if (!probed.ok) {
+      attempts.push({ provider: provider.name, reason: `${probed.reason} (${provider.hint})` });
+      continue;
+    }
+
+    // An explicitly requested model that this provider does not have is not a
+    // failure of the provider -- it is the wrong provider for that model, so
+    // move on rather than letting it substitute something else silently.
+    const id = options.model ?? probed.models[0];
+    if (!probed.models.includes(id)) {
+      attempts.push({ provider: provider.name, reason: `does not have model "${id}"` });
+      continue;
+    }
+
+    const model: Model = { provider, id };
+    try {
+      const response = await withTimeout(
+        `${provider.baseUrl}/chat/completions`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: id, messages, stream: false }),
+        },
+        options.timeoutMs ?? 120_000,
+      );
+      if (!response.ok) {
+        attempts.push({ provider: provider.name, reason: `HTTP ${response.status}` });
+        continue;
+      }
+      const body = (await response.json()) as {
+        choices?: { message?: { content?: string } }[];
+      };
+      const text = body.choices?.[0]?.message?.content;
+      if (typeof text !== 'string') {
+        attempts.push({ provider: provider.name, reason: 'reply had no message content' });
+        continue;
+      }
+      options.onProvider?.(model);
+      return { text, model };
+    } catch (error) {
+      attempts.push({ provider: provider.name, reason: describe(error) });
+    }
+  }
+
+  throw new NoProviderError(attempts);
+};
