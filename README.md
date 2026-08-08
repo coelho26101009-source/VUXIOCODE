@@ -85,6 +85,41 @@ VUXIOCODE does not store, log, or transmit either one anywhere except
 straight to the base URL you configured, and reads them fresh from the
 environment on every run rather than writing them to a file.
 
+## Tools
+
+The model can call four tools, and every call is printed as it happens --
+`[tool] read_file({"path":"a.txt"})` -- before its result goes back to the
+model, so what it did is visible in the transcript, not just its conclusion
+about what it did:
+
+| Tool | Does |
+| --- | --- |
+| `read_file` | read a text file |
+| `write_file` | write a file, creating parent directories if needed |
+| `list_dir` | list a directory's immediate contents |
+| `run_command` | run a shell command, 30s timeout, output capped at 100 KB |
+
+**`read_file` / `write_file` / `list_dir` are confined to the current
+directory tree.** An absolute path, or a `..` that climbs back out, is
+refused outright — a model asked to "read the config" cannot be steered
+into `~/.ssh/id_rsa` by a path it was fed or hallucinated. This is the
+entire boundary these three have.
+
+**`run_command` has no such fence, because there is no path argument to
+fence.** A shell command can `cd` anywhere or delete anything the OS
+permissions allow; the timeout and output cap bound how long and how much,
+not what. Treat it the way you would treat pasting a command a stranger
+handed you: it runs with your permissions, in this directory, for real.
+
+Nothing here is a sandbox. There is no container, no restricted user, no
+filesystem view narrower than the real one outside the three-tool path
+fence above. That trade was made deliberately — a real sandbox is a much
+bigger, more failure-prone thing to build correctly than this project's
+size calls for — but it means the actual protection is: local models run
+on your own hardware where a bad tool call is your problem alone, and a
+hosted provider is a choice you opted into with that understanding already
+stated in the section above it.
+
 ## Use
 
 ```bash

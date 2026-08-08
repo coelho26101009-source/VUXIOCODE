@@ -180,7 +180,27 @@ export const detect = async (
   return results;
 };
 
-export type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
+// Mirrors the OpenAI wire format exactly (rather than a translated shape of
+// our own) so a ChatMessage can go straight into JSON.stringify with no
+// mapping step, and a tool_calls array read off a response can go straight
+// back in on the next turn unchanged.
+export type ToolCall = {
+  readonly id: string;
+  readonly type: 'function';
+  readonly function: { readonly name: string; readonly arguments: string };
+};
+
+export type ChatMessage =
+  | { readonly role: 'system' | 'user'; readonly content: string }
+  | { readonly role: 'assistant'; readonly content: string; readonly tool_calls?: readonly ToolCall[] }
+  | { readonly role: 'tool'; readonly content: string; readonly tool_call_id: string };
+
+// Deliberately not tools.ts's ToolSchema: providers.ts talks to any
+// OpenAI-compatible endpoint and does not need to know what a tool call
+// actually does, only how to forward its schema and read back the result.
+// Importing tools.ts here would make the transport layer depend on the
+// specific tools this one CLI happens to define.
+export type ToolSchema = Readonly<Record<string, unknown>>;
 
 /**
  * Send `messages` to the first provider that accepts them.
@@ -197,9 +217,10 @@ export const chat = async (
     providers?: readonly Provider[];
     model?: string;
     timeoutMs?: number;
+    tools?: readonly ToolSchema[];
     onProvider?: (model: Model) => void;
   } = {},
-): Promise<{ text: string; model: Model }> => {
+): Promise<{ text: string; toolCalls?: readonly ToolCall[]; model: Model }> => {
   const providers = options.providers ?? LOCAL_PROVIDERS;
   const attempts: { provider: string; reason: string }[] = [];
 
@@ -226,7 +247,12 @@ export const chat = async (
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders(provider) },
-          body: JSON.stringify({ model: id, messages, stream: false }),
+          body: JSON.stringify({
+            model: id,
+            messages,
+            stream: false,
+            ...(options.tools ? { tools: options.tools } : {}),
+          }),
         },
         options.timeoutMs ?? 120_000,
       );
@@ -235,15 +261,19 @@ export const chat = async (
         continue;
       }
       const body = (await response.json()) as {
-        choices?: { message?: { content?: string } }[];
+        choices?: { message?: { content?: string | null; tool_calls?: ToolCall[] } }[];
       };
-      const text = body.choices?.[0]?.message?.content;
-      if (typeof text !== 'string') {
+      const message = body.choices?.[0]?.message;
+      // A tool-calling turn is a valid, successful reply with no text at all
+      // -- that used to be indistinguishable from "the provider sent back
+      // garbage" and would have been reported as a failed attempt.
+      if (!message || (typeof message.content !== 'string' && !message.tool_calls?.length)) {
         attempts.push({ provider: provider.name, reason: 'reply had no message content' });
         continue;
       }
+      const text = message.content ?? '';
       options.onProvider?.(model);
-      return { text, model };
+      return { text, toolCalls: message.tool_calls, model };
     } catch (error) {
       attempts.push({ provider: provider.name, reason: describe(error) });
     }

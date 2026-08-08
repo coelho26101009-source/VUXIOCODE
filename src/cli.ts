@@ -14,7 +14,9 @@ import {
   NoProviderError,
   type ChatMessage,
   type Provider,
+  type ToolCall,
 } from './providers.ts';
+import { TOOLS, runTool } from './tools.ts';
 
 // Local providers are always tried; hosted ones only exist here at all if the
 // user opted in via an env var (see hostedProvidersFromEnv). Computed once so
@@ -38,7 +40,17 @@ const SYSTEM_PROMPT = `You are VUXIOCODE, a terminal coding assistant.
 Answer in the language the user writes in. Be direct and technical; skip
 preamble. Write code only when asked, and when you do, make it complete and
 runnable. Point at the root cause of an error rather than its symptom. If a
-question is ambiguous, ask rather than assume.`;
+question is ambiguous, ask rather than assume.
+
+You have tools: read_file, write_file, list_dir, run_command. Use them
+instead of guessing at a file's contents or telling the user to run a
+command themselves -- read the file, run the command, and act on the real
+result. Current directory: ${process.cwd()}.`;
+
+// A model that keeps calling tools forever (its own bug, or a bad local
+// model's tool-calling being unreliable) needs a hard stop -- there is no
+// human confirming each round the way there would be watching it happen.
+const MAX_TOOL_ROUNDS = 10;
 
 const doctor = async (): Promise<number> => {
   warnIfHosted();
@@ -69,17 +81,56 @@ const reportFailure = (error: unknown): void => {
   console.error(`\n  ${error instanceof Error ? error.message : String(error)}\n`);
 };
 
+// Args arrive as a JSON string straight from the model -- may not even parse
+// if it emitted something malformed, which is the model's mistake to see,
+// not a reason to crash the turn.
+const previewArgs = (call: ToolCall): string => {
+  try {
+    return JSON.stringify(JSON.parse(call.function.arguments));
+  } catch {
+    return call.function.arguments;
+  }
+};
+
+const runToolCalls = async (calls: readonly ToolCall[]): Promise<ChatMessage[]> => {
+  const results: ChatMessage[] = [];
+  for (const call of calls) {
+    console.log(`  [tool] ${call.function.name}(${previewArgs(call)})`);
+    let parsedArgs: unknown = {};
+    try {
+      parsedArgs = JSON.parse(call.function.arguments);
+    } catch {
+      results.push({ role: 'tool', tool_call_id: call.id, content: 'error: the tool call arguments were not valid JSON' });
+      continue;
+    }
+    const result = await runTool(call.function.name, parsedArgs);
+    results.push({ role: 'tool', tool_call_id: call.id, content: result });
+  }
+  return results;
+};
+
 const ask = async (messages: ChatMessage[], model?: string): Promise<boolean> => {
   try {
-    const reply = await chat(messages, { model, providers: PROVIDERS });
-    // Reasoning models emit their scratchpad in <think> blocks. It is useful
-    // when debugging a prompt and noise the rest of the time, so it is dropped
-    // here rather than hidden behind a flag nobody discovers.
-    const text = reply.text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-    console.log(`\n${text}\n`);
-    console.log(`  -- ${reply.model.provider.name}/${reply.model.id}\n`);
-    messages.push({ role: 'assistant', content: reply.text });
-    return true;
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      const reply = await chat(messages, { model, providers: PROVIDERS, tools: TOOLS });
+
+      if (reply.toolCalls?.length) {
+        messages.push({ role: 'assistant', content: reply.text, tool_calls: reply.toolCalls });
+        messages.push(...(await runToolCalls(reply.toolCalls)));
+        continue;
+      }
+
+      // Reasoning models emit their scratchpad in <think> blocks. It is useful
+      // when debugging a prompt and noise the rest of the time, so it is
+      // dropped here rather than hidden behind a flag nobody discovers.
+      const text = reply.text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+      console.log(`\n${text}\n`);
+      console.log(`  -- ${reply.model.provider.name}/${reply.model.id}\n`);
+      messages.push({ role: 'assistant', content: reply.text });
+      return true;
+    }
+    console.error(`\n  Stopped after ${MAX_TOOL_ROUNDS} tool calls in a row without a final answer.\n`);
+    return false;
   } catch (error) {
     reportFailure(error);
     return false;
@@ -141,6 +192,10 @@ const main = async (): Promise<number> => {
   first one that answers is used. Local providers (${LOCAL_PROVIDERS.map((p) => p.name).join(', ')})
   need nothing configured. Hosted providers are opt-in via an env var --
   see the README's "Hosted providers" section.
+
+  The model can read files, write files, list directories, and run shell
+  commands in this directory -- each call is printed as it happens. See
+  the README's "Tools" section for what that does and does not sandbox.
 `);
     return 0;
   }

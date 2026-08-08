@@ -35,6 +35,8 @@ const ok = (body: unknown): Response =>
 
 const models = (...ids: string[]) => ok({ data: ids.map((id) => ({ id })) });
 const reply = (content: string) => ok({ choices: [{ message: { content } }] });
+const replyWithToolCalls = (toolCalls: unknown[]) =>
+  ok({ choices: [{ message: { content: null, tool_calls: toolCalls } }] });
 
 // fetch surfaces a closed port this way; the code reads .cause.code to turn it
 // into "not running" rather than the unhelpful bare message.
@@ -222,4 +224,55 @@ test('both hosted providers can be configured at once', () => {
     VUXIOCODE_CHATGPT: '1',
   });
   assert.equal(providers.length, 2);
+});
+
+test('a tools option is forwarded into the request body', async () => {
+  const live = provider('ollama', 11434);
+  const tools = [{ type: 'function', function: { name: 'read_file' } }];
+  const calls = await withFetch(
+    (url) => (url.endsWith('/models') ? models('qwen3:8b') : reply('hi')),
+    async () => {
+      await chat([{ role: 'user', content: 'hi' }], { providers: [live], tools });
+    },
+  );
+  const completion = calls.find((call) => call.url.includes('/chat/completions'));
+  assert.deepEqual(JSON.parse(String(completion?.init?.body)).tools, tools);
+});
+
+test('no tools key is sent at all when the option is omitted', async () => {
+  const live = provider('ollama', 11434);
+  const calls = await withFetch(
+    (url) => (url.endsWith('/models') ? models('qwen3:8b') : reply('hi')),
+    async () => {
+      await chat([{ role: 'user', content: 'hi' }], { providers: [live] });
+    },
+  );
+  const completion = calls.find((call) => call.url.includes('/chat/completions'));
+  assert.equal('tools' in JSON.parse(String(completion?.init?.body)), false);
+});
+
+test('a tool-calls-only reply (no text content) is a success, not "no message content"', async () => {
+  const live = provider('ollama', 11434);
+  const toolCalls = [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.txt"}' } }];
+  await withFetch(
+    (url) => (url.endsWith('/models') ? models('qwen3:8b') : replyWithToolCalls(toolCalls)),
+    async () => {
+      const result = await chat([{ role: 'user', content: 'hi' }], { providers: [live], tools: [] });
+      assert.equal(result.text, '');
+      assert.deepEqual(result.toolCalls, toolCalls);
+    },
+  );
+});
+
+test('a reply with neither content nor tool_calls is still treated as a failure', async () => {
+  const live = provider('ollama', 11434);
+  await withFetch(
+    (url) => (url.endsWith('/models') ? models('qwen3:8b') : ok({ choices: [{ message: {} }] })),
+    async () => {
+      await assert.rejects(
+        () => chat([{ role: 'user', content: 'hi' }], { providers: [live] }),
+        (error: unknown) => error instanceof NoProviderError && /no message content/.test(error.message),
+      );
+    },
+  );
 });
